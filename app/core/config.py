@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str | None = None
     embedding_model: str = "openai/text-embedding-3-small"
+    llm_model: str = "openai/gpt-4o-mini"
+    llm_temperature: float = 0.1
+    llm_timeout_seconds: int = 30
+
+    # RAG retrieval
+    rag_top_k: int = 5
+    rag_history_messages: int = 6
 
     # Pinecone (vector store)
     pinecone_api_key: str | None = None
