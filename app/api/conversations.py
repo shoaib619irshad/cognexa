@@ -290,6 +290,86 @@ async def post_message(
     )
 
 
+@router.get(
+    "/{conversation_id}/actions",
+    response_model=list[PendingActionResponse],
+)
+async def list_conversation_actions(
+    conversation_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DbSession,
+) -> list[PendingActionResponse]:
+    """List agent actions associated with an owned conversation."""
+    conversation = await _get_owned_conversation(
+        db,
+        conversation_id,
+        current_user.id,
+        current_user.workspace_id,
+    )
+    result = await db.execute(
+        select(AgentAction)
+        .where(
+            AgentAction.conversation_id == conversation.id,
+            AgentAction.requested_by == current_user.id,
+        )
+        .order_by(AgentAction.created_at.asc())
+    )
+    return [PendingActionResponse.model_validate(a) for a in result.scalars().all()]
+
+
+@router.patch(
+    "/{conversation_id}/actions/{action_id}",
+    response_model=PendingActionResponse,
+)
+async def update_pending_action(
+    conversation_id: uuid.UUID,
+    action_id: uuid.UUID,
+    payload: CreateTicketArgs,
+    current_user: CurrentUser,
+    db: DbSession,
+) -> PendingActionResponse:
+    """Update validated arguments for a pending ticket action before approval."""
+    conversation = await _get_owned_conversation(
+        db,
+        conversation_id,
+        current_user.id,
+        current_user.workspace_id,
+    )
+
+    action_result = await db.execute(
+        select(AgentAction)
+        .where(
+            AgentAction.id == action_id,
+            AgentAction.conversation_id == conversation.id,
+            AgentAction.requested_by == current_user.id,
+        )
+        .with_for_update()
+    )
+    action = action_result.scalar_one_or_none()
+    if action is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pending action not found",
+        )
+
+    if action.approval_status != ActionApprovalStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending actions can be edited.",
+        )
+
+    if action.tool_name != AgentToolName.CREATE_TICKET.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported tool action.",
+        )
+
+    action.validated_args = payload.model_dump()
+    await db.commit()
+    await db.refresh(action)
+    return PendingActionResponse.model_validate(action)
+
+
 @router.post(
     "/{conversation_id}/actions/{action_id}/confirm",
     response_model=ActionConfirmResponse,

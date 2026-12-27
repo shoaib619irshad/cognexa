@@ -34,6 +34,10 @@ class TicketResponse(BaseModel):
     updated_at: datetime
 
 
+class TicketStatusUpdateRequest(BaseModel):
+    status: TicketStatus
+
+
 class TicketListResponse(BaseModel):
     items: list[TicketResponse]
     total: int

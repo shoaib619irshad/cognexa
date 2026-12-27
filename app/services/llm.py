@@ -12,6 +12,7 @@ AgentIntent = Literal[
     "ticket_lookup",
     "create_ticket",
     "mixed",
+    "greeting",
     "unsupported",
 ]
 
@@ -46,13 +47,36 @@ class IntentClassification(BaseModel):
             "'knowledge' (policy/doc Q&A), "
             "'ticket_lookup' (check status/details of an existing support ticket), "
             "'create_ticket' (open/create a new support ticket without a policy question), "
-            "'mixed' (both a policy/doc question and creating a support ticket), or "
-            "'unsupported' (outside documents and support tickets)."
+            "'mixed' (both a policy/doc question and creating a support ticket), "
+            "'greeting' (greetings, thanks, farewells, or questions about who you are / what you can do), or "
+            "'unsupported' (requests outside documents and support tickets, including live weather, news, emails, refunds, or web access)."
         )
+    )
+    greeting_reply: str | None = Field(
+        default=None,
+        description=(
+            "Short, friendly reply when intent is 'greeting' (e.g., hello, thanks, who are you, "
+            "or explaining what Cognexa can help with). Never answer company policy questions here "
+            "or claim access to live external info like weather or the web."
+        ),
     )
     ticket_id: str | None = Field(
         default=None,
         description="Support ticket UUID if explicitly provided by the user.",
+    )
+    list_tickets: bool = Field(
+        default=False,
+        description=(
+            "True when intent is 'ticket_lookup' and the user wants to count, list, "
+            "or view multiple tickets (e.g., 'How many open tickets do I have?', 'Show my tickets')."
+        ),
+    )
+    ticket_status_filter: Literal["open", "in_progress", "resolved", "closed"] | None = Field(
+        default=None,
+        description=(
+            "Optional status filter when list_tickets is true (e.g., 'open' for "
+            "'how many open tickets?'). Leave null if no status was specified."
+        ),
     )
     has_enough_ticket_details: bool = Field(
         default=False,

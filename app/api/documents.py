@@ -15,8 +15,10 @@ from fastapi import (
 )
 from sqlalchemy import func, select
 
+from pathlib import Path
+
 from app.api.deps import AdminUser, CurrentUser, DbSession
-from app.models import Document, DocumentChunk, DocumentStatus, IngestionJob
+from app.models import Document, DocumentChunk, DocumentStatus, IngestionJob, UserRole
 from app.schemas.document import (
     DocumentListResponse,
     DocumentResponse,
@@ -28,6 +30,7 @@ from app.services.storage import (
     DocumentValidationError,
     build_storage_key,
     delete_document_file,
+    read_document_file,
     save_document_file,
     validate_upload,
 )
@@ -200,12 +203,16 @@ async def list_documents(
     current_user: CurrentUser,
     db: DbSession,
 ) -> DocumentListResponse:
-    """List documents belonging to the authenticated user's workspace."""
-    result = await db.execute(
-        select(Document)
-        .where(Document.workspace_id == current_user.workspace_id)
-        .order_by(Document.created_at.desc())
-    )
+    """List documents belonging to the authenticated user's workspace.
+
+    Employees see only ready documents; admins see all statuses.
+    """
+    stmt = select(Document).where(Document.workspace_id == current_user.workspace_id)
+    if current_user.role != UserRole.ADMIN.value:
+        stmt = stmt.where(Document.status == DocumentStatus.READY.value)
+    stmt = stmt.order_by(Document.created_at.desc())
+
+    result = await db.execute(stmt)
     documents = list(result.scalars().all())
     chunk_counts, latest_jobs = await _load_document_stats(
         db,
@@ -220,6 +227,50 @@ async def list_documents(
         for doc in documents
     ]
     return DocumentListResponse(items=items, total=len(items))
+
+
+@router.get("/{document_id}/content")
+async def get_document_content(
+    document_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DbSession,
+) -> Response:
+    """Stream the original PDF or TXT file for authorized workspace viewing."""
+    document = await _get_workspace_document(
+        db,
+        document_id,
+        current_user.workspace_id,
+    )
+    if (
+        current_user.role != UserRole.ADMIN.value
+        and document.status != DocumentStatus.READY.value
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+
+    try:
+        data = read_document_file(document.storage_key)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document file not found",
+        ) from None
+
+    ext = Path(document.filename).suffix.lower()
+    media_type = "application/pdf" if ext == ".pdf" else "text/plain; charset=utf-8"
+    safe_name = document.filename.replace('"', "").replace("\r", "").replace("\n", "")
+
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)

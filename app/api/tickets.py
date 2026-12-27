@@ -1,9 +1,14 @@
 import uuid
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, status
 
-from app.api.deps import CurrentUser, DbSession
-from app.schemas.ticket import TicketListResponse, TicketResponse
+from app.api.deps import AdminUser, CurrentUser, DbSession
+from app.schemas.ticket import (
+    TicketListResponse,
+    TicketResponse,
+    TicketStatusUpdateRequest,
+)
 from app.services.tickets import get_authorized_ticket, list_authorized_tickets
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
@@ -37,4 +42,29 @@ async def get_ticket(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Ticket not found",
         )
+    return TicketResponse.model_validate(ticket)
+
+
+@router.patch("/{ticket_id}/status", response_model=TicketResponse)
+async def update_ticket_status(
+    ticket_id: uuid.UUID,
+    payload: TicketStatusUpdateRequest,
+    admin_user: AdminUser,
+    db: DbSession,
+) -> TicketResponse:
+    """Update a workspace ticket's lifecycle status (admin only)."""
+    ticket = await get_authorized_ticket(
+        db,
+        ticket_id=ticket_id,
+        user=admin_user,
+    )
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+    ticket.status = payload.status.value
+    ticket.updated_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(ticket)
     return TicketResponse.model_validate(ticket)

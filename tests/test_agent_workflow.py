@@ -542,6 +542,32 @@ async def test_ticket_lookup_authorization_and_unsupported_route() -> None:
     finally:
         app.dependency_overrides.clear()
 
+    # Greeting intent returns friendly direct reply without touching Pinecone
+    llm_greeting = _ScriptedLLM(
+        IntentClassification(
+            intent="greeting",
+            greeting_reply="Hi! I'm Cognexa. How can I help you with policies or tickets today?",
+        )
+    )
+    _override_deps(store, llm_greeting)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            conv_id = (await client.post("/conversations", headers=alice_h)).json()["id"]
+            res = await client.post(
+                f"/conversations/{conv_id}/messages",
+                headers=alice_h,
+                json={"content": "Hello! What can you do?"},
+            )
+            assert res.status_code == 201
+            assert res.json()["intent"] == "greeting"
+            assert "cognexa" in res.json()["assistant_message"]["content"].lower()
+            assert res.json()["pending_action"] is None
+    finally:
+        app.dependency_overrides.clear()
+
     # Unsupported intent returns capability explanation
     llm_unsupported = _ScriptedLLM(IntentClassification(intent="unsupported"))
     _override_deps(store, llm_unsupported)
@@ -560,6 +586,208 @@ async def test_ticket_lookup_authorization_and_unsupported_route() -> None:
             assert "cannot perform that request" in res.json()["assistant_message"]["content"].lower()
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_update_pending_action_before_confirm() -> None:
+    ws_id = uuid.uuid4()
+    alice = _make_user(ws_id, UserRole.EMPLOYEE)
+    bob = _make_user(ws_id, UserRole.EMPLOYEE)
+    store = _FakeStore(users=[alice, bob])
+    llm = _ScriptedLLM(
+        IntentClassification(
+            intent="create_ticket",
+            has_enough_ticket_details=True,
+            ticket_title="Keyboard issue",
+            ticket_description="Initial description for keyboard.",
+        )
+    )
+    _override_deps(store, llm)
+    alice_h = {"Authorization": f"Bearer {create_access_token(alice.id)}"}
+    bob_h = {"Authorization": f"Bearer {create_access_token(bob.id)}"}
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            conv_id = (await client.post("/conversations", headers=alice_h)).json()["id"]
+            turn = await client.post(
+                f"/conversations/{conv_id}/messages",
+                headers=alice_h,
+                json={"content": "Keyboard broken"},
+            )
+            action_id = turn.json()["pending_action"]["id"]
+
+            # Invalid short title -> 422
+            bad = await client.patch(
+                f"/conversations/{conv_id}/actions/{action_id}",
+                headers=alice_h,
+                json={"title": "Hi", "description": "Valid enough description."},
+            )
+            assert bad.status_code == 422
+
+            # Other user cannot edit -> 404
+            forbidden = await client.patch(
+                f"/conversations/{conv_id}/actions/{action_id}",
+                headers=bob_h,
+                json={"title": "Hijacked title", "description": "Not allowed to edit."},
+            )
+            assert forbidden.status_code == 404
+
+            # Owner edits pending action -> 200
+            edited = await client.patch(
+                f"/conversations/{conv_id}/actions/{action_id}",
+                headers=alice_h,
+                json={
+                    "title": "External keyboard disconnected",
+                    "description": "USB keyboard stops responding after laptop sleep.",
+                },
+            )
+            assert edited.status_code == 200
+            assert edited.json()["validated_args"]["title"] == "External keyboard disconnected"
+
+            # Confirm uses the edited args
+            approved = await client.post(
+                f"/conversations/{conv_id}/actions/{action_id}/confirm",
+                headers=alice_h,
+                json={"decision": "approve"},
+            )
+            assert approved.status_code == 200
+            assert approved.json()["ticket"]["title"] == "External keyboard disconnected"
+            assert (
+                approved.json()["ticket"]["description"]
+                == "USB keyboard stops responding after laptop sleep."
+            )
+
+            # Cannot edit after execution -> 409
+            after = await client.patch(
+                f"/conversations/{conv_id}/actions/{action_id}",
+                headers=alice_h,
+                json={"title": "Too late edit", "description": "Already executed action."},
+            )
+            assert after.status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_admin_can_update_ticket_status_only() -> None:
+    ws_a = uuid.uuid4()
+    ws_b = uuid.uuid4()
+    alice = _make_user(ws_a, UserRole.EMPLOYEE)
+    admin_a = _make_user(ws_a, UserRole.ADMIN)
+    admin_b = _make_user(ws_b, UserRole.ADMIN)
+    ticket = _make_ticket(ws_a, alice.id, title="Monitor flickering")
+    store = _FakeStore(users=[alice, admin_a, admin_b], tickets=[ticket])
+    _override_deps(store, _ScriptedLLM(IntentClassification(intent="unsupported")))
+
+    alice_h = {"Authorization": f"Bearer {create_access_token(alice.id)}"}
+    admin_a_h = {"Authorization": f"Bearer {create_access_token(admin_a.id)}"}
+    admin_b_h = {"Authorization": f"Bearer {create_access_token(admin_b.id)}"}
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            # Employee denied -> 403
+            emp_res = await client.patch(
+                f"/tickets/{ticket.id}/status",
+                headers=alice_h,
+                json={"status": "in_progress"},
+            )
+            # Cross-workspace admin denied -> 404
+            other_ws_res = await client.patch(
+                f"/tickets/{ticket.id}/status",
+                headers=admin_b_h,
+                json={"status": "resolved"},
+            )
+            # Invalid status rejected -> 422
+            bad_res = await client.patch(
+                f"/tickets/{ticket.id}/status",
+                headers=admin_a_h,
+                json={"status": "deleted"},
+            )
+            # Same-workspace admin updates status -> 200
+            ok_res = await client.patch(
+                f"/tickets/{ticket.id}/status",
+                headers=admin_a_h,
+                json={"status": "in_progress"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert emp_res.status_code == 403
+    assert other_ws_res.status_code == 404
+    assert bad_res.status_code == 422
+    assert ok_res.status_code == 200
+    assert ok_res.json()["status"] == "in_progress"
+    assert store.tickets[ticket.id].status == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_list_and_count_tickets_respects_role_and_status_filter() -> None:
+    ws_a = uuid.uuid4()
+    ws_b = uuid.uuid4()
+    alice = _make_user(ws_a, UserRole.EMPLOYEE)
+    bob = _make_user(ws_a, UserRole.EMPLOYEE)
+    admin_a = _make_user(ws_a, UserRole.ADMIN)
+    admin_b = _make_user(ws_b, UserRole.ADMIN)
+
+    alice_open = _make_ticket(ws_a, alice.id, title="Alice open laptop")
+    alice_closed = _make_ticket(ws_a, alice.id, title="Alice closed badge")
+    alice_closed.status = TicketStatus.CLOSED.value
+    bob_open = _make_ticket(ws_a, bob.id, title="Bob open VPN")
+    other_ws_open = _make_ticket(ws_b, admin_b.id, title="Other workspace ticket")
+
+    store = _FakeStore(
+        users=[alice, bob, admin_a, admin_b],
+        tickets=[alice_open, alice_closed, bob_open, other_ws_open],
+    )
+    llm = _ScriptedLLM(
+        IntentClassification(
+            intent="ticket_lookup",
+            list_tickets=True,
+            ticket_status_filter="open",
+        )
+    )
+    _override_deps(store, llm)
+
+    alice_h = {"Authorization": f"Bearer {create_access_token(alice.id)}"}
+    admin_a_h = {"Authorization": f"Bearer {create_access_token(admin_a.id)}"}
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            alice_conv = (await client.post("/conversations", headers=alice_h)).json()["id"]
+            a_res = await client.post(
+                f"/conversations/{alice_conv}/messages",
+                headers=alice_h,
+                json={"content": "How many open tickets do I have?"},
+            )
+            admin_conv = (await client.post("/conversations", headers=admin_a_h)).json()["id"]
+            ad_res = await client.post(
+                f"/conversations/{admin_conv}/messages",
+                headers=admin_a_h,
+                json={"content": "How many open tickets are there?"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    a_text = a_res.json()["assistant_message"]["content"]
+    assert "**1** open support ticket" in a_text
+    assert "Alice open laptop" in a_text
+    assert "Alice closed badge" not in a_text
+    assert "Bob open VPN" not in a_text
+
+    ad_text = ad_res.json()["assistant_message"]["content"]
+    assert "**2** open support tickets" in ad_text
+    assert "Alice open laptop" in ad_text
+    assert "Bob open VPN" in ad_text
+    assert "Other workspace ticket" not in ad_text
 
 
 @pytest.mark.asyncio
