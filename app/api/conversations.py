@@ -9,8 +9,17 @@ from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DbSession
 from app.core.config import get_settings
-from app.models import Conversation, Message, MessageRole
+from app.models import (
+    ActionApprovalStatus,
+    AgentAction,
+    AgentToolName,
+    Conversation,
+    Message,
+    MessageRole,
+)
 from app.schemas.conversation import (
+    ActionConfirmRequest,
+    ActionConfirmResponse,
     ChatTurnResponse,
     ConversationCreateRequest,
     ConversationListResponse,
@@ -18,14 +27,18 @@ from app.schemas.conversation import (
     MessageCreateRequest,
     MessageListResponse,
     MessageResponse,
+    PendingActionResponse,
 )
+from app.schemas.ticket import CreateTicketArgs, TicketResponse
+from app.services.agent import run_agent_turn
 from app.services.embeddings import (
     EmbeddingProvider,
     ProviderConfigurationError,
     get_embedding_provider,
 )
 from app.services.llm import LLMProvider, get_llm_provider
-from app.services.rag import HistoryMessage, answer_question
+from app.services.rag import HistoryMessage
+from app.services.tickets import create_ticket_idempotent
 from app.services.vector_store import VectorStore, get_vector_store
 
 logger = logging.getLogger(__name__)
@@ -167,7 +180,7 @@ async def post_message(
     vector_store_factory: VectorStoreFactory,
     llm_factory: LLMFactory,
 ) -> ChatTurnResponse:
-    """Save a user question, run workspace-scoped RAG, and persist the grounded answer."""
+    """Save a user message, run the LangGraph workflow, and persist the turn."""
     settings = get_settings()
     conversation = await _get_owned_conversation(
         db,
@@ -204,17 +217,19 @@ async def post_message(
     await db.refresh(conversation)
 
     try:
-        rag_result = await answer_question(
-            workspace_id=current_user.workspace_id,
+        agent_result = await run_agent_turn(
+            db=db,
+            user=current_user,
+            conversation_id=conversation.id,
             question=payload.content,
             history=history,
-            embedding_provider=embedding_factory(),
-            vector_store=vector_store_factory(),
+            embedding_factory=embedding_factory,
+            vector_store_factory=vector_store_factory,
             llm_provider=llm_factory(),
         )
     except ProviderConfigurationError as exc:
         logger.warning(
-            "rag_chat outcome=config_error conversation_id=%s code=%s",
+            "agent_turn outcome=config_error conversation_id=%s code=%s",
             conversation.id,
             exc.code,
         )
@@ -224,7 +239,7 @@ async def post_message(
         ) from None
     except Exception as exc:
         logger.warning(
-            "rag_chat outcome=provider_error conversation_id=%s error=%s",
+            "agent_turn outcome=provider_error conversation_id=%s error=%s",
             conversation.id,
             type(exc).__name__,
         )
@@ -236,18 +251,148 @@ async def post_message(
     assistant_message = Message(
         conversation_id=conversation.id,
         role=MessageRole.ASSISTANT.value,
-        content=rag_result.answer,
-        cited_sources=rag_result.cited_sources or None,
+        content=agent_result.answer,
+        cited_sources=agent_result.cited_sources or None,
     )
-    conversation.updated_at = datetime.now(UTC)
     db.add(assistant_message)
+
+    pending_action: AgentAction | None = None
+    if agent_result.pending_action is not None:
+        action_id = uuid.uuid4()
+        pending_action = AgentAction(
+            id=action_id,
+            conversation_id=conversation.id,
+            requested_by=current_user.id,
+            tool_name=agent_result.pending_action["tool_name"],
+            validated_args=agent_result.pending_action["validated_args"],
+            approval_status=ActionApprovalStatus.PENDING.value,
+            idempotency_key=f"action:{action_id}",
+        )
+        db.add(pending_action)
+
+    conversation.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(assistant_message)
     await db.refresh(conversation)
+    if pending_action is not None:
+        await db.refresh(pending_action)
 
     return ChatTurnResponse(
         conversation=ConversationResponse.model_validate(conversation),
         user_message=MessageResponse.model_validate(user_message),
+        assistant_message=MessageResponse.model_validate(assistant_message),
+        intent=agent_result.intent,
+        pending_action=(
+            PendingActionResponse.model_validate(pending_action)
+            if pending_action is not None
+            else None
+        ),
+    )
+
+
+@router.post(
+    "/{conversation_id}/actions/{action_id}/confirm",
+    response_model=ActionConfirmResponse,
+)
+async def confirm_agent_action(
+    conversation_id: uuid.UUID,
+    action_id: uuid.UUID,
+    payload: ActionConfirmRequest,
+    current_user: CurrentUser,
+    db: DbSession,
+) -> ActionConfirmResponse:
+    """Explicitly approve or reject a pending write action tied to this conversation."""
+    conversation = await _get_owned_conversation(
+        db,
+        conversation_id,
+        current_user.id,
+        current_user.workspace_id,
+    )
+
+    action_result = await db.execute(
+        select(AgentAction)
+        .where(
+            AgentAction.id == action_id,
+            AgentAction.conversation_id == conversation.id,
+            AgentAction.requested_by == current_user.id,
+        )
+        .with_for_update()
+    )
+    action = action_result.scalar_one_or_none()
+    if action is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pending action not found",
+        )
+
+    if action.approval_status != ActionApprovalStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This action has already been processed.",
+        )
+
+    if action.tool_name != AgentToolName.CREATE_TICKET.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported tool action.",
+        )
+
+    ticket_obj = None
+    ticket_response: TicketResponse | None = None
+
+    if payload.decision == "reject":
+        action.approval_status = ActionApprovalStatus.REJECTED.value
+        action.outcome = {"decision": "rejected"}
+        assistant_text = "Cancelled. No support ticket was created."
+    else:
+        args = CreateTicketArgs.model_validate(action.validated_args)
+        ticket_obj, created = await create_ticket_idempotent(
+            db,
+            workspace_id=current_user.workspace_id,
+            created_by=current_user.id,
+            args=args,
+            idempotency_key=action.idempotency_key,
+        )
+        action.approval_status = ActionApprovalStatus.EXECUTED.value
+        action.ticket_id = ticket_obj.id
+        action.outcome = {
+            "ticket_id": str(ticket_obj.id),
+            "status": ticket_obj.status,
+            "created": created,
+        }
+        assistant_text = (
+            f"Support ticket created successfully!\n"
+            f"- **Ticket ID:** {ticket_obj.id}\n"
+            f"- **Title:** {ticket_obj.title}\n"
+            f"- **Status:** {ticket_obj.status}"
+        )
+
+    assistant_message = Message(
+        conversation_id=conversation.id,
+        role=MessageRole.ASSISTANT.value,
+        content=assistant_text,
+        cited_sources=None,
+    )
+    conversation.updated_at = datetime.now(UTC)
+    db.add(assistant_message)
+    await db.commit()
+    await db.refresh(action)
+    await db.refresh(assistant_message)
+    if ticket_obj is not None:
+        await db.refresh(ticket_obj)
+        ticket_response = TicketResponse.model_validate(ticket_obj)
+
+    logger.info(
+        "agent_action_confirmed decision=%s action_id=%s status=%s workspace_id=%s",
+        payload.decision,
+        action.id,
+        action.approval_status,
+        current_user.workspace_id,
+    )
+
+    return ActionConfirmResponse(
+        action=PendingActionResponse.model_validate(action),
+        ticket=ticket_response,
         assistant_message=MessageResponse.model_validate(assistant_message),
     )
 

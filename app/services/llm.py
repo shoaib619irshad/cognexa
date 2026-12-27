@@ -1,4 +1,4 @@
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
@@ -6,6 +6,14 @@ from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
 from app.services.embeddings import ProviderConfigurationError
+
+AgentIntent = Literal[
+    "knowledge",
+    "ticket_lookup",
+    "create_ticket",
+    "mixed",
+    "unsupported",
+]
 
 
 class GroundedAnswer(BaseModel):
@@ -29,6 +37,49 @@ class GroundedAnswer(BaseModel):
     )
 
 
+class IntentClassification(BaseModel):
+    """Structured routing and argument extraction output for the agent graph."""
+
+    intent: AgentIntent = Field(
+        description=(
+            "Route the user request into exactly one intent: "
+            "'knowledge' (policy/doc Q&A), "
+            "'ticket_lookup' (check status/details of an existing support ticket), "
+            "'create_ticket' (open/create a new support ticket without a policy question), "
+            "'mixed' (both a policy/doc question and creating a support ticket), or "
+            "'unsupported' (outside documents and support tickets)."
+        )
+    )
+    ticket_id: str | None = Field(
+        default=None,
+        description="Support ticket UUID if explicitly provided by the user.",
+    )
+    has_enough_ticket_details: bool = Field(
+        default=False,
+        description=(
+            "True ONLY if the user explicitly described the concrete problem or request "
+            "(e.g., cracked screen, VPN login error, battery not charging, software access needed). "
+            "False if the request is vague or omits what is actually wrong "
+            "(e.g., 'create a ticket for my laptop', 'open a support request', 'I need help')."
+        ),
+    )
+    ticket_title: str | None = Field(
+        default=None,
+        description=(
+            "Concise 3-200 char ticket title based ONLY on details the user stated. "
+            "Leave null when has_enough_ticket_details is false."
+        ),
+    )
+    ticket_description: str | None = Field(
+        default=None,
+        description=(
+            "Concrete description of the issue based ONLY on details the user stated. "
+            "Leave null when has_enough_ticket_details is false. "
+            "NEVER paraphrase the command into filler like 'User wants to create a ticket for their laptop.'"
+        ),
+    )
+
+
 class LLMProvider(Protocol):
     model_name: str
 
@@ -36,6 +87,11 @@ class LLMProvider(Protocol):
         self,
         messages: list[BaseMessage],
     ) -> GroundedAnswer: ...
+
+    async def classify_intent(
+        self,
+        messages: list[BaseMessage],
+    ) -> IntentClassification: ...
 
 
 class OpenAIChatProvider:
@@ -66,8 +122,12 @@ class OpenAIChatProvider:
 
         chat_model = ChatOpenAI(**kwargs)
         # function_calling works reliably across OpenRouter-routed models.
-        self._structured = chat_model.with_structured_output(
+        self._grounded_structured = chat_model.with_structured_output(
             GroundedAnswer,
+            method="function_calling",
+        )
+        self._intent_structured = chat_model.with_structured_output(
+            IntentClassification,
             method="function_calling",
         )
 
@@ -75,10 +135,19 @@ class OpenAIChatProvider:
         self,
         messages: list[BaseMessage],
     ) -> GroundedAnswer:
-        result = await self._structured.ainvoke(messages)
+        result = await self._grounded_structured.ainvoke(messages)
         if isinstance(result, GroundedAnswer):
             return result
         return GroundedAnswer.model_validate(result)
+
+    async def classify_intent(
+        self,
+        messages: list[BaseMessage],
+    ) -> IntentClassification:
+        result = await self._intent_structured.ainvoke(messages)
+        if isinstance(result, IntentClassification):
+            return result
+        return IntentClassification.model_validate(result)
 
 
 def get_llm_provider() -> LLMProvider:

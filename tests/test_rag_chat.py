@@ -26,7 +26,7 @@ from app.db.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Conversation, Message, MessageRole, User, UserRole  # noqa: E402
 from app.services.embeddings import ProviderConfigurationError  # noqa: E402
-from app.services.llm import GroundedAnswer, get_llm_provider  # noqa: E402
+from app.services.llm import GroundedAnswer, IntentClassification, get_llm_provider  # noqa: E402
 from app.services.rag import (  # noqa: E402
     INSUFFICIENT_EVIDENCE_MESSAGE,
     HistoryMessage,
@@ -207,6 +207,12 @@ class _FakeLLM:
         if self.fail:
             raise RuntimeError("llm outage")
         return self.response
+
+    async def classify_intent(
+        self,
+        _messages: list[BaseMessage],
+    ) -> IntentClassification:
+        return IntentClassification(intent="knowledge")
 
 
 def _make_match(

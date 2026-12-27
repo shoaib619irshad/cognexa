@@ -1,10 +1,11 @@
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from app.models.enums import MessageRole
+from app.models.enums import ActionApprovalStatus, AgentToolName, MessageRole
+from app.schemas.ticket import TicketResponse
 
 
 def _non_blank(value: str) -> str:
@@ -47,6 +48,30 @@ class CitedSourceResponse(BaseModel):
     snippet: str
 
 
+class PendingActionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    conversation_id: uuid.UUID
+    tool_name: AgentToolName
+    validated_args: dict[str, Any]
+    approval_status: ActionApprovalStatus
+    ticket_id: uuid.UUID | None = None
+    outcome: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ActionConfirmRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+
+
+class ActionConfirmResponse(BaseModel):
+    action: PendingActionResponse
+    ticket: TicketResponse | None = None
+    assistant_message: "MessageResponse"
+
+
 class MessageCreateRequest(BaseModel):
     content: NonBlankText = Field(max_length=4000)
 
@@ -71,3 +96,5 @@ class ChatTurnResponse(BaseModel):
     conversation: ConversationResponse
     user_message: MessageResponse
     assistant_message: MessageResponse
+    intent: str | None = None
+    pending_action: PendingActionResponse | None = None
