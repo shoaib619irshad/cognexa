@@ -190,6 +190,8 @@ class _FakeAsyncSession:
                 docs = [d for d in docs if d.workspace_id == params["workspace_id_1"]]
             if "checksum_1" in params:
                 docs = [d for d in docs if d.checksum == params["checksum_1"]]
+            if "status_1" in params:
+                docs = [d for d in docs if d.status == params["status_1"]]
             docs.sort(key=lambda d: d.created_at, reverse=True)
             return _FakeResult(docs)
 
@@ -433,8 +435,14 @@ async def test_employee_cannot_upload_retry_or_delete() -> None:
     ws_id = uuid.uuid4()
     employee = _make_user(ws_id, UserRole.EMPLOYEE)
     admin = _make_user(ws_id, UserRole.ADMIN)
-    doc = _make_doc(ws_id, admin.id, status=DocumentStatus.FAILED)
-    store = _FakeStore(users=[employee, admin], documents=[doc])
+    ready_doc = _make_doc(ws_id, admin.id, status=DocumentStatus.READY)
+    failed_doc = _make_doc(
+        ws_id,
+        admin.id,
+        status=DocumentStatus.FAILED,
+        checksum="b" * 64,
+    )
+    store = _FakeStore(users=[employee, admin], documents=[ready_doc, failed_doc])
     _override_deps(store, _FakeVectorStore())
     token = create_access_token(employee.id)
 
@@ -449,10 +457,16 @@ async def test_employee_cannot_upload_retry_or_delete() -> None:
                 headers=headers,
                 files={"file": ("note.txt", b"hello", "text/plain")},
             )
-            retry = await client.post(f"/documents/{doc.id}/retry", headers=headers)
-            delete_res = await client.delete(f"/documents/{doc.id}", headers=headers)
+            retry = await client.post(
+                f"/documents/{failed_doc.id}/retry",
+                headers=headers,
+            )
+            delete_res = await client.delete(
+                f"/documents/{ready_doc.id}",
+                headers=headers,
+            )
             listing = await client.get("/documents", headers=headers)
-            detail = await client.get(f"/documents/{doc.id}", headers=headers)
+            detail = await client.get(f"/documents/{ready_doc.id}", headers=headers)
     finally:
         app.dependency_overrides.clear()
 
@@ -460,8 +474,66 @@ async def test_employee_cannot_upload_retry_or_delete() -> None:
     assert retry.status_code == 403
     assert delete_res.status_code == 403
     assert listing.status_code == 200
+    # Employees only see ready documents (failed_doc is filtered out)
     assert listing.json()["total"] == 1
+    assert listing.json()["items"][0]["id"] == str(ready_doc.id)
     assert detail.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_document_content_viewer_authorization_and_headers(tmp_path: Path) -> None:
+    ws_a = uuid.uuid4()
+    ws_b = uuid.uuid4()
+    employee_a = _make_user(ws_a, UserRole.EMPLOYEE)
+    admin_a = _make_user(ws_a, UserRole.ADMIN)
+    admin_b = _make_user(ws_b, UserRole.ADMIN)
+
+    ready_key = build_storage_key(ws_a, uuid.uuid4(), ".txt")
+    failed_key = build_storage_key(ws_a, uuid.uuid4(), ".txt")
+    save_document_file(ready_key, b"Employee handbook content", base_dir=tmp_path)
+    save_document_file(failed_key, b"Draft content", base_dir=tmp_path)
+
+    ready_doc = _make_doc(ws_a, admin_a.id, status=DocumentStatus.READY, storage_key=ready_key)
+    failed_doc = _make_doc(
+        ws_a,
+        admin_a.id,
+        status=DocumentStatus.FAILED,
+        checksum="c" * 64,
+        storage_key=failed_key,
+    )
+    store = _FakeStore(
+        users=[employee_a, admin_a, admin_b],
+        documents=[ready_doc, failed_doc],
+    )
+    _override_deps(store, _FakeVectorStore())
+
+    emp_h = {"Authorization": f"Bearer {create_access_token(employee_a.id)}"}
+    admin_a_h = {"Authorization": f"Bearer {create_access_token(admin_a.id)}"}
+    admin_b_h = {"Authorization": f"Bearer {create_access_token(admin_b.id)}"}
+
+    try:
+        with patch(
+            "app.api.documents.read_document_file",
+            side_effect=lambda key: (tmp_path / key).read_bytes(),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                emp_ok = await client.get(f"/documents/{ready_doc.id}/content", headers=emp_h)
+                emp_failed = await client.get(f"/documents/{failed_doc.id}/content", headers=emp_h)
+                admin_failed = await client.get(f"/documents/{failed_doc.id}/content", headers=admin_a_h)
+                other_ws = await client.get(f"/documents/{ready_doc.id}/content", headers=admin_b_h)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert emp_ok.status_code == 200
+    assert emp_ok.content == b"Employee handbook content"
+    assert emp_ok.headers["content-type"] == "text/plain; charset=utf-8"
+    assert emp_ok.headers["x-content-type-options"] == "nosniff"
+    assert emp_failed.status_code == 404
+    assert admin_failed.status_code == 200
+    assert other_ws.status_code == 404
 
 
 @pytest.mark.asyncio

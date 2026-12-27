@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from app.models.agent_action import AgentAction
     from app.models.message import Message
     from app.models.user import User
     from app.models.workspace import Workspace
@@ -47,4 +48,9 @@ class Conversation(TimestampMixin, Base):
         back_populates="conversation",
         cascade="all, delete-orphan",
         order_by="Message.created_at",
+    )
+    agent_actions: Mapped[list[AgentAction]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="AgentAction.created_at",
     )

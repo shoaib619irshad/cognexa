@@ -33,6 +33,22 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str | None = None
     embedding_model: str = "openai/text-embedding-3-small"
+    llm_model: str = "openai/gpt-4o-mini"
+    llm_temperature: float = 0.1
+    llm_timeout_seconds: int = 30
+
+    # RAG retrieval
+    rag_top_k: int = 5
+    rag_history_messages: int = 6
+
+    # Speech (local faster-whisper STT + edge-tts neural TTS)
+    stt_model: str = "base"
+    stt_device: str = "cpu"
+    stt_compute_type: str = "int8"
+    max_audio_size_mb: int = 10
+    max_audio_duration_seconds: int = 120
+    tts_voice: str = "en-US-AriaNeural"
+    tts_max_chars: int = 2000
 
     # Pinecone (vector store)
     pinecone_api_key: str | None = None
