@@ -27,6 +27,23 @@ class Settings(BaseSettings):
     seed_admin_email: str = "admin@cognexa.local"
     seed_admin_password: str | None = None
 
+    # LLM & Embeddings (OpenRouter preferred, direct OpenAI supported)
+    openrouter_api_key: str | None = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openai_api_key: str | None = None
+    openai_base_url: str | None = None
+    embedding_model: str = "openai/text-embedding-3-small"
+
+    # Pinecone (vector store)
+    pinecone_api_key: str | None = None
+    pinecone_index_name: str = "cognexa-docs"
+
+    # Document ingestion & chunking
+    upload_dir: str = "storage/uploads"
+    max_upload_size_mb: int = 10
+    chunk_size_tokens: int = 600
+    chunk_overlap_tokens: int = 100
+
 
 @lru_cache
 def get_settings() -> Settings:

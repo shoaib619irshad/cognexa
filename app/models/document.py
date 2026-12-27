@@ -10,6 +10,8 @@ from app.db.base import Base, TimestampMixin
 from app.models.enums import DocumentStatus
 
 if TYPE_CHECKING:
+    from app.models.document_chunk import DocumentChunk
+    from app.models.ingestion_job import IngestionJob
     from app.models.user import User
     from app.models.workspace import Workspace
 
@@ -61,3 +63,13 @@ class Document(TimestampMixin, Base):
 
     workspace: Mapped[Workspace] = relationship(back_populates="documents")
     uploader: Mapped[User | None] = relationship(back_populates="documents")
+    ingestion_jobs: Mapped[list[IngestionJob]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="IngestionJob.created_at",
+    )
+    chunks: Mapped[list[DocumentChunk]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="DocumentChunk.chunk_index",
+    )
