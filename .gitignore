@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
 
 # Virtual environments
 .venv
@@ -12,5 +13,5 @@ wheels/
 # Environment variables
 .env
 
-# Lock files
-uv.lock
+# Storage
+storage/
