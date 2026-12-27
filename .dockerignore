@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[oc]
+.pytest_cache
+.env
+storage
+tests
+NexusAI_PRD.md
+README.md
+compose.yaml
+Dockerfile
+.dockerignore
